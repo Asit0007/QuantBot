@@ -190,11 +190,35 @@ def _cached(symbol: str) -> dict | None:
     return data
 
 
+RETRY_WAIT_SECONDS = 10
+
+
+class FetchError(Exception):
+    """Screener.in did not answer (dropped connection, timeout, DNS) even after one retry.
+
+    Distinct from "no page / unparseable" (fetch_fundamentals returns None for
+    those): the caller skips the symbol and reports it, so one dropped
+    connection no longer ends the whole nightly run (it did on 2026-11-26).
+    """
+
+
+def _get(url: str) -> requests.Response:
+    try:
+        return requests.get(url, headers=HEADERS, timeout=20)
+    except requests.RequestException:
+        time.sleep(RETRY_WAIT_SECONDS)
+    try:
+        return requests.get(url, headers=HEADERS, timeout=20)
+    except requests.RequestException as exc:
+        raise FetchError(f"{url}: {type(exc).__name__}") from exc
+
+
 def fetch_fundamentals(symbol: str, force_refresh: bool = False) -> dict | None:
     """Fundamentals for one NSE symbol, consolidated first then standalone.
 
     Returns None if Screener.in has no page for the symbol, or the page
-    couldn't be parsed — never a partially-filled dict.
+    couldn't be parsed — never a partially-filled dict. Raises FetchError if
+    the site didn't answer at all, even after one retry.
     """
     if not force_refresh:
         cached = _cached(symbol)
@@ -203,7 +227,7 @@ def fetch_fundamentals(symbol: str, force_refresh: bool = False) -> dict | None:
 
     for url_template in (URL_CONSOLIDATED, URL_STANDALONE):
         url = url_template.format(symbol=symbol)
-        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp = _get(url)
         time.sleep(SLEEP_SECONDS)
         if resp.status_code != 200:
             continue

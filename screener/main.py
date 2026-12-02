@@ -24,6 +24,25 @@ def _rsi_for(symbol: str, price_panel) -> float | None:
     return latest_rsi(price_panel.loc[symbol])
 
 
+# More than this share of NSE symbols unreachable = the network (or Screener.in) was down,
+# not one flaky page: stop with an error (exit 1, which OpsCopilot reports) rather than send
+# a digest that silently screened only part of the universe.
+MAX_UNREACHABLE_SHARE = 0.25
+
+
+def _check_unreachable(unreachable: list[str], total: int) -> None:
+    if total and len(unreachable) > max(5, MAX_UNREACHABLE_SHARE * total):
+        raise SystemExit(f"Screener.in did not answer for {len(unreachable)} of {total} symbols "
+                         f"(more than {MAX_UNREACHABLE_SHARE:.0%}); no digest sent. "
+                         f"First: {', '.join(unreachable[:10])}")
+
+
+def _unreachable_note(unreachable: list[str], total: int) -> str:
+    shown = ", ".join(unreachable[:15]) + (" ..." if len(unreachable) > 15 else "")
+    return (f"Note: {len(unreachable)} of {total} NSE stocks were skipped tonight because "
+            f"Screener.in did not answer: {shown}")
+
+
 def run(top_n: int | None, limit: int | None, dry_run: bool, force_refresh: bool) -> None:
     # --top-n is a testing convenience: it overrides BOTH the NSE equity cap
     # and the US equity cap at once, for a fast small run. In production
@@ -41,10 +60,16 @@ def run(top_n: int | None, limit: int | None, dry_run: bool, force_refresh: bool
 
     value_oversold: list[tuple[str, float, object]] = []
     value_qualified: list[tuple[str, float | None, object]] = []
+    unreachable: list[str] = []
 
     for i, symbol in enumerate(equity_symbols, 1):
         print(f"  [{i}/{len(equity_symbols)}] {symbol}", end="\r", file=sys.stderr)
-        fundamentals = screener_in.fetch_fundamentals(symbol, force_refresh=force_refresh)
+        try:
+            fundamentals = screener_in.fetch_fundamentals(symbol, force_refresh=force_refresh)
+        except screener_in.FetchError as exc:
+            print(f"\n  ! {symbol}: Screener.in did not answer ({exc}); skipped", file=sys.stderr)
+            unreachable.append(symbol)
+            continue
         if fundamentals is None:
             continue
         result = value_screen.score_instrument(fundamentals)
@@ -56,6 +81,7 @@ def run(top_n: int | None, limit: int | None, dry_run: bool, force_refresh: bool
         else:
             value_qualified.append((symbol, rsi, result))
     print(file=sys.stderr)
+    _check_unreachable(unreachable, len(equity_symbols))
 
     price_only_oversold: dict[str, list[tuple[str, float, float]]] = {}
     for tier_label, symbols in (("ETF", uni["etf"]), ("REIT", uni["reit"]),
@@ -91,6 +117,8 @@ def run(top_n: int | None, limit: int | None, dry_run: bool, force_refresh: bool
         price_only_oversold["US Equity (S&P 500)"] = us_oversold
 
     messages = digest.build_digest(as_of, value_oversold, value_qualified, price_only_oversold)
+    if unreachable:
+        messages.append(_unreachable_note(unreachable, len(equity_symbols)))
 
     if dry_run:
         for m in messages:
